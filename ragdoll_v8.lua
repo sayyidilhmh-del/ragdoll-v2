@@ -1,5 +1,5 @@
 -- ==========================================
--- DEFEAT RAGDOLLS FOR POWERS! - V7 [VOID // ROOT EDITION]
+-- DEFEAT RAGDOLLS FOR POWERS! - V8 [VOID // ROOT EDITION]
 -- ==========================================
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -45,7 +45,7 @@ local function hasPendingLoot()
 end
 
 -- ==========================================
--- 1. SCAN OWNED POWERS (HANYA POWER YANG DIMILIKI)
+-- 1. SCAN OWNED POWERS (62 OWNED POWERS)
 -- ==========================================
 local function getOwnedPowers()
     local owned = {}
@@ -54,44 +54,34 @@ local function getOwnedPowers()
     if type(PlayerState.state) == "table" and type(PlayerState.state.powers) == "table" then
         for _, pName in ipairs(PlayerState.state.powers) do
             if type(pName) == "string" and pName ~= "" and not seen[pName] then
-                local isOwned = true
-                if type(PlayerState.Owns) == "function" then
-                    local ok, res = pcall(PlayerState.Owns, pName)
-                    if ok then isOwned = (res == true) end
-                end
-                if isOwned then
-                    seen[pName] = true
-                    table.insert(owned, pName)
-                end
+                seen[pName] = true
+                table.insert(owned, pName)
             end
-        end
-    end
-
-    if type(PlayerState.state) == "table" and type(PlayerState.state.power) == "string" then
-        local cur = PlayerState.state.power
-        if cur ~= "" and not seen[cur] then
-            seen[cur] = true
-            table.insert(owned, cur)
         end
     end
 
     return owned
 end
 
+local currentEquippedName = (type(PlayerState.loadout) == "table" and type(PlayerState.loadout.slots) == "table" and PlayerState.loadout.slots[1]) or "-"
+
 local function equipPower(powerName)
     if type(powerName) ~= "string" or powerName == "" then return end
-    local activeSlot = 1
-    if type(Ui.ActiveSlot) == "function" then
-        local ok, slot = pcall(Ui.ActiveSlot)
-        if ok and tonumber(slot) then
-            activeSlot = tonumber(slot)
+
+    -- Timpa slot 1 di server dengan power berikutnya dari daftar power yang dimiliki
+    pcall(function()
+        RequestRemote:FireServer("SetLoadout", 1, powerName)
+    end)
+
+    -- Sinkronkan kit klien & reset cooldown UI
+    if type(Ui.Equip) == "function" then
+        local ok = pcall(Ui.Equip, powerName)
+        if not ok then
+            pcall(Ui.Equip, Ui, powerName)
         end
     end
 
-    RequestRemote:FireServer("SetLoadout", activeSlot, powerName)
-    if type(Ui.Equip) == "function" then
-        pcall(Ui.Equip, powerName)
-    end
+    currentEquippedName = powerName
 end
 
 -- ==========================================
@@ -242,7 +232,7 @@ task.spawn(function()
                     swapIndex = (swapIndex % #ownedPowers) + 1
                     local nextPower = ownedPowers[swapIndex]
 
-                    if type(PlayerState.state) == "table" and PlayerState.state.power == nextPower then
+                    if currentEquippedName == nextPower then
                         swapIndex = (swapIndex % #ownedPowers) + 1
                         nextPower = ownedPowers[swapIndex]
                     end
@@ -258,8 +248,8 @@ end)
 -- ==========================================
 -- 6. AUTO COLLECT QUEUE & WORKER (AKTIF SAAT FASE LOOT)
 -- ==========================================
-if not env._RagdollCollectV7 then
-    env._RagdollCollectV7 = true
+if not env._RagdollCollectV8 then
+    env._RagdollCollectV8 = true
     ProgressRemote.OnClientEvent:Connect(function(eventType, data)
         if not env.AutoCollect or type(data) ~= "table" then return end
         local now = workspace:GetServerTimeNow()
@@ -345,8 +335,8 @@ end)
 -- ==========================================
 -- 7. ANTI-AFK (PREVENT 20-MINUTE IDLE KICK)
 -- ==========================================
-if not env._RagdollAntiAFKV7 then
-    env._RagdollAntiAFKV7 = true
+if not env._RagdollAntiAFKV8 then
+    env._RagdollAntiAFKV8 = true
     LocalPlayer.Idled:Connect(function()
         if not env.AntiAFK then return end
         pcall(function()
@@ -418,10 +408,7 @@ local function readLootCounts()
 end
 
 local function readCurrentPower()
-    if type(PlayerState) == "table" and type(PlayerState.state) == "table" and type(PlayerState.state.power) == "string" then
-        return PlayerState.state.power
-    end
-    return "-"
+    return tostring(currentEquippedName or "-")
 end
 
 local function resetAllFlags()
@@ -507,7 +494,7 @@ TitleLabel.Size = UDim2.new(1, -96, 0, 18)
 TitleLabel.Position = UDim2.fromOffset(36, 7)
 TitleLabel.BackgroundTransparency = 1
 TitleLabel.Font = Enum.Font.GothamBold
-TitleLabel.Text = "Ragdoll Farm V7"
+TitleLabel.Text = "Ragdoll Farm V8"
 TitleLabel.TextColor3 = Theme.Text
 TitleLabel.TextSize = 13
 TitleLabel.TextXAlignment = Enum.TextXAlignment.Left
@@ -519,7 +506,7 @@ SubtitleLabel.Size = UDim2.new(1, -96, 0, 14)
 SubtitleLabel.Position = UDim2.fromOffset(36, 25)
 SubtitleLabel.BackgroundTransparency = 1
 SubtitleLabel.Font = Enum.Font.Code
-SubtitleLabel.Text = "VOID // ROOT • Active: -"
+SubtitleLabel.Text = "VOID // ROOT • " .. readCurrentPower()
 SubtitleLabel.TextColor3 = Theme.Muted
 SubtitleLabel.TextSize = 10
 SubtitleLabel.TextXAlignment = Enum.TextXAlignment.Left
@@ -773,7 +760,7 @@ end
 
 createToggle("Auto Farm", "TP + M1 otomatis", "AutoFarm", 10)
 createToggle("Auto Skill", "Tekan Move 1-3", "AutoSkill", 11)
-createToggle("Auto Swap Powers", "Rotasi SetLoadout", "AutoSwap", 12)
+createToggle("Auto Swap Powers", "Rotasi SetLoadout (62 Powers)", "AutoSwap", 12)
 createToggle("Auto Collect", "Klaim koin & gem", "AutoCollect", 13)
 createToggle("Anti AFK", "Cegah kick 20 menit", "AntiAFK", 14)
 
