@@ -1,5 +1,5 @@
 -- ==========================================
--- DEFEAT RAGDOLLS FOR POWERS! - V9 [VOID // ROOT EDITION]
+-- DEFEAT RAGDOLLS FOR POWERS! - V10 [VOID // ROOT EDITION]
 -- ==========================================
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -23,7 +23,8 @@ local PlayerState = require(ClientFolder:WaitForChild("PlayerState"))
 -- State Toggle & Konfigurasi Siklus Waktu
 local env = (type(getgenv) == "function" and getgenv()) or _G
 if env.AutoFarm == nil then env.AutoFarm = false end
-if env.PriorityBoss == nil then env.PriorityBoss = true end
+if env.PriorityVillain == nil then env.PriorityVillain = true end
+if env.IncludeLairBoss == nil then env.IncludeLairBoss = false end
 if env.SafeBehind == nil then env.SafeBehind = true end
 if env.AutoSkill == nil then env.AutoSkill = false end
 if env.AutoSwap == nil then env.AutoSwap = false end -- [BETA]
@@ -38,7 +39,8 @@ local LOOT_MAX_DURATION = env.LootMaxDuration
 -- State Machine ("FARM" | "LOOT")
 local currentPhase = "FARM"
 local currentTarget = nil
-local currentTargetIsBoss = false
+local currentTargetLabel = "Scanning..."
+local currentTargetIsVillain = false
 local pendingCoins = {}
 local pendingGems = {}
 local swapIndex = 1
@@ -48,103 +50,112 @@ local function hasPendingLoot()
 end
 
 -- ==========================================
--- 1. DETEKSI VILLAIN / HERO / NAMED RAGDOLL
+-- 1. DETEKSI AKURAT WORKSPACE.VILLAINS & RAGDOLLS
 -- ==========================================
-local GENERIC_NAMES = {
-    ragdoll = true,
-    dummy = true,
-    npc = true,
-    citizen = true,
-    civilian = true,
-    pedestrian = true,
-    thug = true,
-    enemy = true,
-}
+local function getTargetParts(npc)
+    if not (npc and npc:IsA("Model")) then return nil, nil end
+    local head = npc:FindFirstChild("Head")
+    local torso = npc:FindFirstChild("HumanoidRootPart")
+        or npc:FindFirstChild("UpperTorso")
+        or npc:FindFirstChild("Torso")
+        or npc.PrimaryPart
+        or npc:FindFirstChildWhichIsA("BasePart")
+    return head, torso
+end
 
-local function isValidTargetModel(npc)
-    if not (npc and npc:IsA("Model")) then return false end
+local function isAliveTarget(npc)
+    if not (npc and npc:IsA("Model") and npc.Parent) then return false end
     if Players:GetPlayerFromCharacter(npc) then return false end
     if npc:GetAttribute("KO") or npc:GetAttribute("Dormant") or npc:GetAttribute("Loose") then
         return false
     end
+
     local hum = npc:FindFirstChildOfClass("Humanoid")
-    local rootPart = npc:FindFirstChild("HumanoidRootPart") or npc:FindFirstChild("UpperTorso") or npc:FindFirstChild("Torso")
-    if not (hum and hum.Health > 0 and rootPart) then
-        return false
-    end
-    return true, hum, rootPart
+    local attrHealth = npc:GetAttribute("Health")
+    local hp = (hum and hum.Health) or (type(attrHealth) == "number" and attrHealth) or 0
+    if hp <= 0 then return false end
+
+    local _, torso = getTargetParts(npc)
+    if not torso then return false end
+
+    return true, torso, hp
 end
 
-local function isSpecialTarget(npc, hum)
-    if not npc then return false end
-    -- 1. Cek jika berada di folder Villains / Bosses / Heroes
-    local parentName = npc.Parent and npc.Parent.Name:lower() or ""
-    if parentName:find("villain") or parentName:find("boss") or parentName:find("hero") then
-        return true
+local function getVillainDisplayName(npc)
+    local bName = npc:GetAttribute("BossName")
+    local vKind = npc:GetAttribute("VillainKind")
+    if type(bName) == "string" and bName ~= "" then
+        if type(vKind) == "string" and vKind ~= "" and vKind ~= bName then
+            return bName .. " (" .. vKind .. ")"
+        end
+        return bName
     end
-
-    -- 2. Cek atribut khusus dari server
-    if npc:GetAttribute("Villain") or npc:GetAttribute("Boss") or npc:GetAttribute("Hero")
-    or npc:GetAttribute("Powered") or npc:GetAttribute("Named") or npc:GetAttribute("Kit") then
-        return true
-    end
-
-    -- 3. Cek nama spesifik (Thor, Gojo, Batman, dll — bukan nama generik Ragdoll/Citizen)
-    local cleanName = npc.Name:lower():gsub("[%d%s_%-]", "")
-    if cleanName ~= "" and not GENERIC_NAMES[cleanName] then
-        return true
-    end
-
-    -- 4. Cek MaxHealth di atas ragdoll standar
-    if hum and hum.MaxHealth >= 250 then
-        return true
-    end
-
-    return false
+    return npc.Name
 end
 
 local function getBestTarget()
     local char = LocalPlayer.Character
     local root = char and char:FindFirstChild("HumanoidRootPart")
-    if not root then return nil, false end
+    if not root then return nil, false, "Scanning..." end
 
-    local bestBoss, bestBossDist = nil, math.huge
-    local bestNormal, bestNormalDist = nil, math.huge
+    local bestHunter, bestHunterDist = nil, math.huge
+    local bestLairBoss, bestLairDist = nil, math.huge
+    local bestCitizen, bestCitizenDist = nil, math.huge
 
-    local function scanContainer(container, forceSpecial)
-        if not container then return end
-        for _, npc in ipairs(container:GetChildren()) do
-            local ok, hum, tPart = isValidTargetModel(npc)
+    -- 1. Scan folder workspace.Villains (Raven/Batman, Umbrax/Tyrant, Gojo, Thor, dll)
+    local villainsFolder = workspace:FindFirstChild("Villains")
+    if villainsFolder and env.PriorityVillain then
+        for _, npc in ipairs(villainsFolder:GetChildren()) do
+            local ok, torso = isAliveTarget(npc)
             if ok then
-                local dist = (tPart.Position - root.Position).Magnitude
-                local special = forceSpecial or isSpecialTarget(npc, hum)
-                if special then
-                    if dist < bestBossDist then
-                        bestBossDist = dist
-                        bestBoss = npc
+                local dist = (torso.Position - root.Position).Magnitude
+                local isLair = (npc:GetAttribute("LairBoss") == true)
+                if isLair then
+                    if env.IncludeLairBoss and dist < bestLairDist then
+                        bestLairDist = dist
+                        bestLairBoss = npc
                     end
                 else
-                    if dist < bestNormalDist then
-                        bestNormalDist = dist
-                        bestNormal = npc
+                    -- Roaming Villain / Hunter / Hero (Raven, Gojo, Thor, Batman, dll)
+                    if dist < bestHunterDist then
+                        bestHunterDist = dist
+                        bestHunter = npc
                     end
                 end
             end
         end
     end
 
-    -- Scan folder Ragdolls & folder Villains/Bosses jika ada di Workspace
-    scanContainer(workspace:FindFirstChild("Ragdolls"), false)
-    scanContainer(workspace:FindFirstChild("Villains"), true)
-    scanContainer(workspace:FindFirstChild("Bosses"), true)
+    if env.PriorityVillain then
+        if bestHunter then
+            return bestHunter, true, "[VILLAIN] " .. getVillainDisplayName(bestHunter)
+        end
+        if env.IncludeLairBoss and bestLairBoss then
+            return bestLairBoss, true, "[LAIR] " .. getVillainDisplayName(bestLairBoss)
+        end
+    end
 
-    if env.PriorityBoss and bestBoss then
-        return bestBoss, true
+    -- 2. Scan folder workspace.Ragdolls (Citizen biasa)
+    local ragdollsFolder = workspace:FindFirstChild("Ragdolls")
+    if ragdollsFolder then
+        for _, npc in ipairs(ragdollsFolder:GetChildren()) do
+            local ok, torso = isAliveTarget(npc)
+            if ok then
+                local dist = (torso.Position - root.Position).Magnitude
+                if dist < bestCitizenDist then
+                    bestCitizenDist = dist
+                    bestCitizen = npc
+                end
+            end
+        end
     end
-    if bestNormal then
-        return bestNormal, false
+
+    if bestCitizen then
+        local cName = bestCitizen:GetAttribute("CitizenName") or bestCitizen.Name
+        return bestCitizen, false, tostring(cName)
     end
-    return bestBoss, (bestBoss ~= nil)
+
+    return nil, false, "Scanning..."
 end
 
 -- ==========================================
@@ -205,23 +216,23 @@ task.spawn(function()
 
         if not (env.AutoFarm and env.AutoCollect) then continue end
 
-        -- Jika sedang melawan Boss/Villain prioritas, selesaikan dulu sebelum looting
-        if env.PriorityBoss and currentTargetIsBoss and currentTarget and isValidTargetModel(currentTarget) then
+        -- Jangan masuk fase LOOT kalau sedang melawan Villain/Boss aktif
+        if env.PriorityVillain and currentTargetIsVillain and currentTarget and isAliveTarget(currentTarget) then
             continue
         end
 
         if hasPendingLoot() then
             currentPhase = "LOOT"
             currentTarget = nil
-            currentTargetIsBoss = false
+            currentTargetIsVillain = false
             local lootStart = os.clock()
 
             while (os.clock() - lootStart) < LOOT_MAX_DURATION do
                 if not (env.AutoFarm and env.AutoCollect) then break end
-                -- Jika Boss/Villain baru muncul saat looting, langsung potong looting & serang Boss
-                if env.PriorityBoss then
-                    local bossCheck, isBoss = getBestTarget()
-                    if bossCheck and isBoss then
+                -- Jika Villain muncul saat looting, langsung potong looting dan serang Villain
+                if env.PriorityVillain then
+                    local checkTarget, isVil = getBestTarget()
+                    if checkTarget and isVil then
                         break
                     end
                 end
@@ -242,7 +253,8 @@ end)
 RunService.Heartbeat:Connect(function()
     if not env.AutoFarm or currentPhase ~= "FARM" then
         currentTarget = nil
-        currentTargetIsBoss = false
+        currentTargetIsVillain = false
+        currentTargetLabel = "Idle"
         return
     end
 
@@ -251,19 +263,19 @@ RunService.Heartbeat:Connect(function()
     local hum = char and char:FindFirstChildOfClass("Humanoid")
     if not (root and hum and hum.Health > 0) then return end
 
-    -- Selalu cek ulang target (agar langsung beralih begitu Villain/Boss spawn)
-    local bestTarget, isBoss = getBestTarget()
-    if env.PriorityBoss and isBoss then
+    local bestTarget, isVil, label = getBestTarget()
+    if env.PriorityVillain and isVil then
         currentTarget = bestTarget
-        currentTargetIsBoss = true
-    elseif not currentTarget or not isValidTargetModel(currentTarget) then
+        currentTargetIsVillain = true
+        currentTargetLabel = label
+    elseif not currentTarget or not isAliveTarget(currentTarget) then
         currentTarget = bestTarget
-        currentTargetIsBoss = isBoss
+        currentTargetIsVillain = isVil
+        currentTargetLabel = label
     end
 
     if currentTarget then
-        local head = currentTarget:FindFirstChild("Head")
-        local torso = currentTarget:FindFirstChild("HumanoidRootPart") or currentTarget:FindFirstChild("UpperTorso") or currentTarget:FindFirstChild("Torso")
+        local head, torso = getTargetParts(currentTarget)
         local anchor = head or torso
 
         if anchor and torso then
@@ -271,7 +283,7 @@ RunService.Heartbeat:Connect(function()
             local safePos
 
             if env.SafeBehind then
-                -- Posisi blindspot: 5.2 stud di belakang & 3.2 stud di atas kepala musuh (di luar hitbox pukulan depan)
+                -- Posisi blindspot di belakang atas kepala musuh (di luar hitbox pukulan depan)
                 safePos = anchor.Position + (backDir * 5.2) + Vector3.new(0, 3.2, 0)
             else
                 safePos = torso.Position + (backDir * 3.5)
@@ -291,7 +303,7 @@ task.spawn(function()
         local hum = char and char:FindFirstChildOfClass("Humanoid")
         if not (hum and hum.Health > 0) then continue end
 
-        if currentTarget and isValidTargetModel(currentTarget) then
+        if currentTarget and isAliveTarget(currentTarget) then
             pcall(FistsModule.Press)
             task.wait(0.05)
             pcall(FistsModule.Release)
@@ -323,7 +335,6 @@ task.spawn(function()
                 task.wait(0.12)
             end
 
-            -- [BETA] Auto Swap Ability
             if env.AutoSwap and currentPhase == "FARM" and env.AutoSkill then
                 local ownedPowers = getOwnedPowers()
                 if #ownedPowers > 1 then
@@ -347,8 +358,8 @@ end)
 -- ==========================================
 -- 6. AUTO COLLECT QUEUE & WORKER (AKTIF SAAT FASE LOOT)
 -- ==========================================
-if not env._RagdollCollectV9 then
-    env._RagdollCollectV9 = true
+if not env._RagdollCollectV10 then
+    env._RagdollCollectV10 = true
     ProgressRemote.OnClientEvent:Connect(function(eventType, data)
         if not env.AutoCollect or type(data) ~= "table" then return end
         local now = workspace:GetServerTimeNow()
@@ -434,8 +445,8 @@ end)
 -- ==========================================
 -- 7. ANTI-AFK (PREVENT 20-MINUTE IDLE KICK)
 -- ==========================================
-if not env._RagdollAntiAFKV9 then
-    env._RagdollAntiAFKV9 = true
+if not env._RagdollAntiAFKV10 then
+    env._RagdollAntiAFKV10 = true
     LocalPlayer.Idled:Connect(function()
         if not env.AntiAFK then return end
         pcall(function()
@@ -446,7 +457,7 @@ if not env._RagdollAntiAFKV9 then
 end
 
 -- ==========================================
--- 8. MONOCHROME UI + VOID // ROOT EMBLEM (V9)
+-- 8. MONOCHROME UI + VOID // ROOT EMBLEM (FREE-DRAG)
 -- ==========================================
 local Theme = {
     Bg = Color3.fromRGB(14, 14, 16),
@@ -506,17 +517,10 @@ local function readLootCounts()
     return #pendingCoins, #pendingGems
 end
 
-local function readTargetDisplay()
-    if currentTarget and currentTarget.Parent then
-        local prefix = currentTargetIsBoss and "[BOSS] " or ""
-        return prefix .. currentTarget.Name
-    end
-    return "Scanning..."
-end
-
 local function resetAllFlags()
     env.AutoFarm = false
-    env.PriorityBoss = false
+    env.PriorityVillain = false
+    env.IncludeLairBoss = false
     env.SafeBehind = false
     env.AutoSkill = false
     env.AutoSwap = false
@@ -551,19 +555,21 @@ end
 local ScreenGui = Instance.new("ScreenGui")
 ScreenGui.Name = "RagdollMonochromeUI"
 ScreenGui.ResetOnSpawn = false
+ScreenGui.IgnoreGuiInset = true
 ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 ScreenGui.Parent = targetParent
 
-local EXPANDED_SIZE = UDim2.fromOffset(278, 634)
+local EXPANDED_SIZE = UDim2.fromOffset(278, 430)
 
 local MainFrame = Instance.new("Frame")
 MainFrame.Name = "MainFrame"
 MainFrame.Size = EXPANDED_SIZE
-MainFrame.Position = UDim2.new(0.5, -139, 0.08, 0)
+MainFrame.Position = UDim2.fromOffset(24, 60)
 MainFrame.BackgroundColor3 = Theme.Bg
 MainFrame.BackgroundTransparency = 0.04
 MainFrame.BorderSizePixel = 0
 MainFrame.ClipsDescendants = true
+MainFrame.Active = true
 MainFrame.Parent = ScreenGui
 addCorner(MainFrame, 10)
 addStroke(MainFrame, Theme.Border, 1.2)
@@ -574,6 +580,7 @@ Header.Name = "Header"
 Header.Size = UDim2.new(1, 0, 0, 46)
 Header.BackgroundColor3 = Theme.HeaderBg
 Header.BorderSizePixel = 0
+Header.Active = true
 Header.Parent = MainFrame
 addCorner(Header, 10)
 
@@ -599,7 +606,7 @@ TitleLabel.Size = UDim2.new(1, -96, 0, 18)
 TitleLabel.Position = UDim2.fromOffset(36, 7)
 TitleLabel.BackgroundTransparency = 1
 TitleLabel.Font = Enum.Font.GothamBold
-TitleLabel.Text = "Ragdoll Farm V9"
+TitleLabel.Text = "Ragdoll Farm V10"
 TitleLabel.TextColor3 = Theme.Text
 TitleLabel.TextSize = 13
 TitleLabel.TextXAlignment = Enum.TextXAlignment.Left
@@ -642,12 +649,23 @@ CloseBtn.AutoButtonColor = false
 CloseBtn.Parent = Header
 addCorner(CloseBtn, 6)
 
-local Content = Instance.new("Frame")
+local Content = Instance.new("ScrollingFrame")
 Content.Name = "Content"
-Content.Size = UDim2.new(1, -20, 1, -58)
-Content.Position = UDim2.fromOffset(10, 52)
+Content.Size = UDim2.new(1, -14, 1, -56)
+Content.Position = UDim2.fromOffset(7, 50)
 Content.BackgroundTransparency = 1
+Content.BorderSizePixel = 0
+Content.ScrollBarThickness = 2
+Content.ScrollBarImageColor3 = Theme.Border
+Content.CanvasSize = UDim2.new(0, 0, 0, 0)
+Content.AutomaticCanvasSize = Enum.AutomaticSize.Y
 Content.Parent = MainFrame
+
+local ContentPad = Instance.new("UIPadding")
+ContentPad.PaddingLeft = UDim.new(0, 3)
+ContentPad.PaddingRight = UDim.new(0, 5)
+ContentPad.PaddingBottom = UDim.new(0, 6)
+ContentPad.Parent = Content
 
 local ListLayout = Instance.new("UIListLayout")
 ListLayout.Padding = UDim.new(0, 5)
@@ -864,12 +882,13 @@ local function createToggle(labelText, subText, envKey, order)
 end
 
 createToggle("Auto Farm", "TP + M1 otomatis", "AutoFarm", 10)
-createToggle("Priority Boss / Villain", "Kunci Thor, Gojo, Batman & Named", "PriorityBoss", 11)
-createToggle("Anti-Hit Blindspot", "Selalu di belakang atas kepala", "SafeBehind", 12)
-createToggle("Auto Skill", "Tekan Move 1-3", "AutoSkill", 13)
-createToggle("Auto Collect", "Klaim koin & gem", "AutoCollect", 14)
-createToggle("Auto Swap Powers [BETA]", "Eksperimental SetLoadout", "AutoSwap", 15)
-createToggle("Anti AFK", "Cegah kick 20 menit", "AntiAFK", 16)
+createToggle("Priority Villains", "Kunci Raven/Batman, Gojo, Thor", "PriorityVillain", 11)
+createToggle("Include Lair Bosses", "Serang Umbrax / Boss Arena", "IncludeLairBoss", 12)
+createToggle("Anti-Hit Blindspot", "Selalu di belakang atas kepala", "SafeBehind", 13)
+createToggle("Auto Skill", "Tekan Move 1-3", "AutoSkill", 14)
+createToggle("Auto Collect", "Klaim koin & gem", "AutoCollect", 15)
+createToggle("Auto Swap Powers [BETA]", "Eksperimental SetLoadout", "AutoSwap", 16)
+createToggle("Anti AFK", "Cegah kick 20 menit", "AntiAFK", 17)
 
 -- Kontrol Durasi Siklus (Farm & Loot)
 local DurationCard = Instance.new("Frame")
@@ -942,61 +961,62 @@ end
 createStepper(6, "Durasi Farm", "farm", 5)
 createStepper(32, "Batas Loot", "loot", 5)
 
--- Drag halus untuk Mouse & Touch
+-- Free-Drag 360° untuk Mouse & Touch (Atas, Bawah, Kiri, Kanan)
 local function makeDraggable(dragHandle, targetFrame)
     local dragging = false
-    local dragInput = nil
+    local activeInput = nil
     local dragStart = Vector2.zero
-    local startPos = targetFrame.Position
+    local startOffset = Vector2.zero
 
-    local function clampPosition(pos)
+    local function clampPosition(newX, newY)
         local camera = workspace.CurrentCamera
-        if not camera then return pos end
+        if not camera then
+            return UDim2.fromOffset(newX, newY)
+        end
         local vp = camera.ViewportSize
         local sz = targetFrame.AbsoluteSize
-        local maxX = math.max(8, vp.X - sz.X - 8)
-        local maxY = math.max(8, vp.Y - sz.Y - 8)
+        local minX = -(sz.X - 60)
+        local maxX = vp.X - 60
+        local minY = 0
+        local maxY = math.max(40, vp.Y - 46)
         return UDim2.fromOffset(
-            math.clamp(pos.X.Offset, 8, maxX),
-            math.clamp(pos.Y.Offset, 8, maxY)
+            math.clamp(newX, minX, maxX),
+            math.clamp(newY, minY, maxY)
         )
     end
 
     dragHandle.InputBegan:Connect(function(input)
         if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
             dragging = true
-            dragStart = input.Position
-            startPos = UDim2.fromOffset(targetFrame.AbsolutePosition.X, targetFrame.AbsolutePosition.Y)
-            input.Changed:Connect(function()
-                if input.UserInputState == Enum.UserInputState.End then
-                    dragging = false
-                end
-            end)
-        end
-    end)
-
-    dragHandle.InputChanged:Connect(function(input)
-        if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
-            dragInput = input
+            activeInput = input
+            dragStart = Vector2.new(input.Position.X, input.Position.Y)
+            startOffset = Vector2.new(targetFrame.Position.X.Offset, targetFrame.Position.Y.Offset)
         end
     end)
 
     UserInputService.InputChanged:Connect(function(input)
-        if dragging and input == dragInput then
-            local delta = input.Position - dragStart
-            local nextPos = UDim2.fromOffset(startPos.X.Offset + delta.X, startPos.Y.Offset + delta.Y)
-            targetFrame.Position = clampPosition(nextPos)
+        if dragging and (input == activeInput or input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+            local delta = Vector2.new(input.Position.X, input.Position.Y) - dragStart
+            targetFrame.Position = clampPosition(startOffset.X + delta.X, startOffset.Y + delta.Y)
+        end
+    end)
+
+    UserInputService.InputEnded:Connect(function(input)
+        if input == activeInput or input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = false
+            activeInput = nil
         end
     end)
 end
 
 makeDraggable(Header, MainFrame)
+makeDraggable(EmblemCard, MainFrame)
 
--- Floating Chip saat diminimize
+-- Floating Chip saat diminimize (juga bebas digeser 360°)
 local FloatingChip = Instance.new("TextButton")
 FloatingChip.Name = "FloatingChip"
 FloatingChip.Size = UDim2.fromOffset(44, 44)
-FloatingChip.Position = UDim2.new(0, 16, 0.35, 0)
+FloatingChip.Position = UDim2.fromOffset(16, 120)
 FloatingChip.BackgroundColor3 = Theme.HeaderBg
 FloatingChip.Font = Enum.Font.Code
 FloatingChip.Text = "⋈"
@@ -1009,9 +1029,19 @@ addCorner(FloatingChip, 10)
 addStroke(FloatingChip, Theme.ActiveBorder, 1.2)
 makeDraggable(FloatingChip, FloatingChip)
 
+local chipPressStart = Vector2.zero
+FloatingChip.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+        chipPressStart = Vector2.new(input.Position.X, input.Position.Y)
+    end
+end)
+
 FloatingChip.MouseButton1Click:Connect(function()
-    FloatingChip.Visible = false
-    MainFrame.Visible = true
+    local curPos = UserInputService:GetMouseLocation()
+    if (curPos - chipPressStart).Magnitude < 18 or UserInputService.TouchEnabled then
+        FloatingChip.Visible = false
+        MainFrame.Visible = true
+    end
 end)
 
 MinBtn.MouseButton1Click:Connect(function()
@@ -1033,7 +1063,7 @@ task.spawn(function()
         local cCount, gCount = readLootCounts()
         CoinsText.Text = "Coins: " .. tostring(cCount)
         GemsText.Text = "Gems: " .. tostring(gCount)
-        SubtitleLabel.Text = "VOID // ROOT • " .. readTargetDisplay()
+        SubtitleLabel.Text = "VOID // ROOT • " .. tostring(currentTargetLabel)
 
         task.wait(0.25)
     end
