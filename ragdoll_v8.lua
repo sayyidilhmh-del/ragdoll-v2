@@ -1,5 +1,5 @@
 -- ==========================================
--- DEFEAT RAGDOLLS FOR POWERS! - V8 [VOID // ROOT EDITION]
+-- DEFEAT RAGDOLLS FOR POWERS! - V9 [VOID // ROOT EDITION]
 -- ==========================================
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -23,8 +23,10 @@ local PlayerState = require(ClientFolder:WaitForChild("PlayerState"))
 -- State Toggle & Konfigurasi Siklus Waktu
 local env = (type(getgenv) == "function" and getgenv()) or _G
 if env.AutoFarm == nil then env.AutoFarm = false end
+if env.PriorityBoss == nil then env.PriorityBoss = true end
+if env.SafeBehind == nil then env.SafeBehind = true end
 if env.AutoSkill == nil then env.AutoSkill = false end
-if env.AutoSwap == nil then env.AutoSwap = false end
+if env.AutoSwap == nil then env.AutoSwap = false end -- [BETA]
 if env.AutoCollect == nil then env.AutoCollect = false end
 if env.AntiAFK == nil then env.AntiAFK = true end
 if env.FarmDuration == nil then env.FarmDuration = 30 end
@@ -36,6 +38,7 @@ local LOOT_MAX_DURATION = env.LootMaxDuration
 -- State Machine ("FARM" | "LOOT")
 local currentPhase = "FARM"
 local currentTarget = nil
+local currentTargetIsBoss = false
 local pendingCoins = {}
 local pendingGems = {}
 local swapIndex = 1
@@ -45,7 +48,107 @@ local function hasPendingLoot()
 end
 
 -- ==========================================
--- 1. SCAN OWNED POWERS (62 OWNED POWERS)
+-- 1. DETEKSI VILLAIN / HERO / NAMED RAGDOLL
+-- ==========================================
+local GENERIC_NAMES = {
+    ragdoll = true,
+    dummy = true,
+    npc = true,
+    citizen = true,
+    civilian = true,
+    pedestrian = true,
+    thug = true,
+    enemy = true,
+}
+
+local function isValidTargetModel(npc)
+    if not (npc and npc:IsA("Model")) then return false end
+    if Players:GetPlayerFromCharacter(npc) then return false end
+    if npc:GetAttribute("KO") or npc:GetAttribute("Dormant") or npc:GetAttribute("Loose") then
+        return false
+    end
+    local hum = npc:FindFirstChildOfClass("Humanoid")
+    local rootPart = npc:FindFirstChild("HumanoidRootPart") or npc:FindFirstChild("UpperTorso") or npc:FindFirstChild("Torso")
+    if not (hum and hum.Health > 0 and rootPart) then
+        return false
+    end
+    return true, hum, rootPart
+end
+
+local function isSpecialTarget(npc, hum)
+    if not npc then return false end
+    -- 1. Cek jika berada di folder Villains / Bosses / Heroes
+    local parentName = npc.Parent and npc.Parent.Name:lower() or ""
+    if parentName:find("villain") or parentName:find("boss") or parentName:find("hero") then
+        return true
+    end
+
+    -- 2. Cek atribut khusus dari server
+    if npc:GetAttribute("Villain") or npc:GetAttribute("Boss") or npc:GetAttribute("Hero")
+    or npc:GetAttribute("Powered") or npc:GetAttribute("Named") or npc:GetAttribute("Kit") then
+        return true
+    end
+
+    -- 3. Cek nama spesifik (Thor, Gojo, Batman, dll — bukan nama generik Ragdoll/Citizen)
+    local cleanName = npc.Name:lower():gsub("[%d%s_%-]", "")
+    if cleanName ~= "" and not GENERIC_NAMES[cleanName] then
+        return true
+    end
+
+    -- 4. Cek MaxHealth di atas ragdoll standar
+    if hum and hum.MaxHealth >= 250 then
+        return true
+    end
+
+    return false
+end
+
+local function getBestTarget()
+    local char = LocalPlayer.Character
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    if not root then return nil, false end
+
+    local bestBoss, bestBossDist = nil, math.huge
+    local bestNormal, bestNormalDist = nil, math.huge
+
+    local function scanContainer(container, forceSpecial)
+        if not container then return end
+        for _, npc in ipairs(container:GetChildren()) do
+            local ok, hum, tPart = isValidTargetModel(npc)
+            if ok then
+                local dist = (tPart.Position - root.Position).Magnitude
+                local special = forceSpecial or isSpecialTarget(npc, hum)
+                if special then
+                    if dist < bestBossDist then
+                        bestBossDist = dist
+                        bestBoss = npc
+                    end
+                else
+                    if dist < bestNormalDist then
+                        bestNormalDist = dist
+                        bestNormal = npc
+                    end
+                end
+            end
+        end
+    end
+
+    -- Scan folder Ragdolls & folder Villains/Bosses jika ada di Workspace
+    scanContainer(workspace:FindFirstChild("Ragdolls"), false)
+    scanContainer(workspace:FindFirstChild("Villains"), true)
+    scanContainer(workspace:FindFirstChild("Bosses"), true)
+
+    if env.PriorityBoss and bestBoss then
+        return bestBoss, true
+    end
+    if bestNormal then
+        return bestNormal, false
+    end
+    return bestBoss, (bestBoss ~= nil)
+end
+
+-- ==========================================
+-- 2. SCAN OWNED POWERS [BETA]
 -- ==========================================
 local function getOwnedPowers()
     local owned = {}
@@ -67,49 +170,16 @@ local currentEquippedName = (type(PlayerState.loadout) == "table" and type(Playe
 
 local function equipPower(powerName)
     if type(powerName) ~= "string" or powerName == "" then return end
-
-    -- Timpa slot 1 di server dengan power berikutnya dari daftar power yang dimiliki
     pcall(function()
         RequestRemote:FireServer("SetLoadout", 1, powerName)
     end)
-
-    -- Sinkronkan kit klien & reset cooldown UI
     if type(Ui.Equip) == "function" then
         local ok = pcall(Ui.Equip, powerName)
         if not ok then
             pcall(Ui.Equip, Ui, powerName)
         end
     end
-
     currentEquippedName = powerName
-end
-
--- ==========================================
--- 2. CARI RAGDOLL TERDEKAT (TANPA BRING/SUMMON)
--- ==========================================
-local function getNearestRagdoll()
-    local ragdolls = workspace:FindFirstChild("Ragdolls")
-    local char = LocalPlayer.Character
-    local root = char and char:FindFirstChild("HumanoidRootPart")
-    if not (ragdolls and root) then return nil end
-
-    local nearest = nil
-    local shortestDist = math.huge
-
-    for _, npc in ipairs(ragdolls:GetChildren()) do
-        if npc:IsA("Model") and not npc:GetAttribute("KO") and not npc:GetAttribute("Dormant") and not npc:GetAttribute("Loose") then
-            local hum = npc:FindFirstChildOfClass("Humanoid")
-            local targetPart = npc:FindFirstChild("HumanoidRootPart") or npc:FindFirstChild("UpperTorso") or npc:FindFirstChild("Torso")
-            if hum and hum.Health > 0 and targetPart then
-                local dist = (targetPart.Position - root.Position).Magnitude
-                if dist < shortestDist then
-                    shortestDist = dist
-                    nearest = npc
-                end
-            end
-        end
-    end
-    return nearest
 end
 
 -- ==========================================
@@ -135,13 +205,26 @@ task.spawn(function()
 
         if not (env.AutoFarm and env.AutoCollect) then continue end
 
+        -- Jika sedang melawan Boss/Villain prioritas, selesaikan dulu sebelum looting
+        if env.PriorityBoss and currentTargetIsBoss and currentTarget and isValidTargetModel(currentTarget) then
+            continue
+        end
+
         if hasPendingLoot() then
             currentPhase = "LOOT"
             currentTarget = nil
+            currentTargetIsBoss = false
             local lootStart = os.clock()
 
             while (os.clock() - lootStart) < LOOT_MAX_DURATION do
                 if not (env.AutoFarm and env.AutoCollect) then break end
+                -- Jika Boss/Villain baru muncul saat looting, langsung potong looting & serang Boss
+                if env.PriorityBoss then
+                    local bossCheck, isBoss = getBestTarget()
+                    if bossCheck and isBoss then
+                        break
+                    end
+                end
                 if not hasPendingLoot() then
                     break
                 end
@@ -154,11 +237,12 @@ task.spawn(function()
 end)
 
 -- ==========================================
--- 4. AUTO FARM: MOVEMENT + FISTS.PRESS()
+-- 4. AUTO FARM: SAFE BLINDSPOT POSITION + M1
 -- ==========================================
 RunService.Heartbeat:Connect(function()
     if not env.AutoFarm or currentPhase ~= "FARM" then
         currentTarget = nil
+        currentTargetIsBoss = false
         return
     end
 
@@ -167,34 +251,47 @@ RunService.Heartbeat:Connect(function()
     local hum = char and char:FindFirstChildOfClass("Humanoid")
     if not (root and hum and hum.Health > 0) then return end
 
-    if not currentTarget or not currentTarget.Parent or currentTarget:GetAttribute("KO") then
-        currentTarget = getNearestRagdoll()
-    else
-        local tHum = currentTarget:FindFirstChildOfClass("Humanoid")
-        if not tHum or tHum.Health <= 0 then
-            currentTarget = getNearestRagdoll()
-        end
+    -- Selalu cek ulang target (agar langsung beralih begitu Villain/Boss spawn)
+    local bestTarget, isBoss = getBestTarget()
+    if env.PriorityBoss and isBoss then
+        currentTarget = bestTarget
+        currentTargetIsBoss = true
+    elseif not currentTarget or not isValidTargetModel(currentTarget) then
+        currentTarget = bestTarget
+        currentTargetIsBoss = isBoss
     end
 
     if currentTarget then
-        local tPart = currentTarget:FindFirstChild("HumanoidRootPart") or currentTarget:FindFirstChild("UpperTorso") or currentTarget:FindFirstChild("Torso")
-        if tPart then
-            local targetPos = tPart.Position
-            local offsetPos = targetPos - (tPart.CFrame.LookVector * 3.5)
-            root.CFrame = CFrame.lookAt(Vector3.new(offsetPos.X, targetPos.Y, offsetPos.Z), targetPos)
+        local head = currentTarget:FindFirstChild("Head")
+        local torso = currentTarget:FindFirstChild("HumanoidRootPart") or currentTarget:FindFirstChild("UpperTorso") or currentTarget:FindFirstChild("Torso")
+        local anchor = head or torso
+
+        if anchor and torso then
+            local backDir = -torso.CFrame.LookVector
+            local safePos
+
+            if env.SafeBehind then
+                -- Posisi blindspot: 5.2 stud di belakang & 3.2 stud di atas kepala musuh (di luar hitbox pukulan depan)
+                safePos = anchor.Position + (backDir * 5.2) + Vector3.new(0, 3.2, 0)
+            else
+                safePos = torso.Position + (backDir * 3.5)
+            end
+
+            root.CFrame = CFrame.lookAt(safePos, anchor.Position)
             root.AssemblyLinearVelocity = Vector3.zero
+            root.AssemblyAngularVelocity = Vector3.zero
         end
     end
 end)
 
 task.spawn(function()
-    while task.wait(0.15) do
+    while task.wait(0.14) do
         if not env.AutoFarm or currentPhase ~= "FARM" then continue end
         local char = LocalPlayer.Character
         local hum = char and char:FindFirstChildOfClass("Humanoid")
         if not (hum and hum.Health > 0) then continue end
 
-        if currentTarget then
+        if currentTarget and isValidTargetModel(currentTarget) then
             pcall(FistsModule.Press)
             task.wait(0.05)
             pcall(FistsModule.Release)
@@ -203,7 +300,7 @@ task.spawn(function()
 end)
 
 -- ==========================================
--- 5. AUTO SKILL + AUTO SWAP POWER (ANTI TUMPANG TINDIH)
+-- 5. AUTO SKILL + AUTO SWAP POWER [BETA]
 -- ==========================================
 task.spawn(function()
     while task.wait(0.25) do
@@ -212,7 +309,8 @@ task.spawn(function()
         local hum = char and char:FindFirstChildOfClass("Humanoid")
         if not (hum and hum.Health > 0) then continue end
 
-        if currentTarget or getNearestRagdoll() then
+        local targetNow = currentTarget or getBestTarget()
+        if targetNow then
             for slot = 1, 3 do
                 if currentPhase ~= "FARM" or not env.AutoSkill then break end
                 pcall(function()
@@ -225,6 +323,7 @@ task.spawn(function()
                 task.wait(0.12)
             end
 
+            -- [BETA] Auto Swap Ability
             if env.AutoSwap and currentPhase == "FARM" and env.AutoSkill then
                 local ownedPowers = getOwnedPowers()
                 if #ownedPowers > 1 then
@@ -248,8 +347,8 @@ end)
 -- ==========================================
 -- 6. AUTO COLLECT QUEUE & WORKER (AKTIF SAAT FASE LOOT)
 -- ==========================================
-if not env._RagdollCollectV8 then
-    env._RagdollCollectV8 = true
+if not env._RagdollCollectV9 then
+    env._RagdollCollectV9 = true
     ProgressRemote.OnClientEvent:Connect(function(eventType, data)
         if not env.AutoCollect or type(data) ~= "table" then return end
         local now = workspace:GetServerTimeNow()
@@ -335,8 +434,8 @@ end)
 -- ==========================================
 -- 7. ANTI-AFK (PREVENT 20-MINUTE IDLE KICK)
 -- ==========================================
-if not env._RagdollAntiAFKV8 then
-    env._RagdollAntiAFKV8 = true
+if not env._RagdollAntiAFKV9 then
+    env._RagdollAntiAFKV9 = true
     LocalPlayer.Idled:Connect(function()
         if not env.AntiAFK then return end
         pcall(function()
@@ -347,14 +446,14 @@ if not env._RagdollAntiAFKV8 then
 end
 
 -- ==========================================
--- 8. UPGRADED MONOCHROME UI + VOID // ROOT EMBLEM
+-- 8. MONOCHROME UI + VOID // ROOT EMBLEM (V9)
 -- ==========================================
 local Theme = {
     Bg = Color3.fromRGB(14, 14, 16),
     HeaderBg = Color3.fromRGB(22, 22, 25),
     RowBg = Color3.fromRGB(22, 22, 25),
     Border = Color3.fromRGB(52, 52, 58),
-    ActiveBorder = Color3.fromRGB(180, 180, 185),
+    ActiveBorder = Color3.fromRGB(185, 185, 192),
     Text = Color3.fromRGB(242, 242, 244),
     Muted = Color3.fromRGB(154, 154, 163),
     Accent = Color3.fromRGB(235, 235, 239),
@@ -407,12 +506,18 @@ local function readLootCounts()
     return #pendingCoins, #pendingGems
 end
 
-local function readCurrentPower()
-    return tostring(currentEquippedName or "-")
+local function readTargetDisplay()
+    if currentTarget and currentTarget.Parent then
+        local prefix = currentTargetIsBoss and "[BOSS] " or ""
+        return prefix .. currentTarget.Name
+    end
+    return "Scanning..."
 end
 
 local function resetAllFlags()
     env.AutoFarm = false
+    env.PriorityBoss = false
+    env.SafeBehind = false
     env.AutoSkill = false
     env.AutoSwap = false
     env.AutoCollect = false
@@ -449,12 +554,12 @@ ScreenGui.ResetOnSpawn = false
 ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 ScreenGui.Parent = targetParent
 
-local EXPANDED_SIZE = UDim2.fromOffset(276, 566)
+local EXPANDED_SIZE = UDim2.fromOffset(278, 634)
 
 local MainFrame = Instance.new("Frame")
 MainFrame.Name = "MainFrame"
 MainFrame.Size = EXPANDED_SIZE
-MainFrame.Position = UDim2.new(0.5, -138, 0.12, 0)
+MainFrame.Position = UDim2.new(0.5, -139, 0.08, 0)
 MainFrame.BackgroundColor3 = Theme.Bg
 MainFrame.BackgroundTransparency = 0.04
 MainFrame.BorderSizePixel = 0
@@ -494,7 +599,7 @@ TitleLabel.Size = UDim2.new(1, -96, 0, 18)
 TitleLabel.Position = UDim2.fromOffset(36, 7)
 TitleLabel.BackgroundTransparency = 1
 TitleLabel.Font = Enum.Font.GothamBold
-TitleLabel.Text = "Ragdoll Farm V8"
+TitleLabel.Text = "Ragdoll Farm V9"
 TitleLabel.TextColor3 = Theme.Text
 TitleLabel.TextSize = 13
 TitleLabel.TextXAlignment = Enum.TextXAlignment.Left
@@ -506,7 +611,7 @@ SubtitleLabel.Size = UDim2.new(1, -96, 0, 14)
 SubtitleLabel.Position = UDim2.fromOffset(36, 25)
 SubtitleLabel.BackgroundTransparency = 1
 SubtitleLabel.Font = Enum.Font.Code
-SubtitleLabel.Text = "VOID // ROOT • " .. readCurrentPower()
+SubtitleLabel.Text = "VOID // ROOT • Scanning..."
 SubtitleLabel.TextColor3 = Theme.Muted
 SubtitleLabel.TextSize = 10
 SubtitleLabel.TextXAlignment = Enum.TextXAlignment.Left
@@ -545,14 +650,14 @@ Content.BackgroundTransparency = 1
 Content.Parent = MainFrame
 
 local ListLayout = Instance.new("UIListLayout")
-ListLayout.Padding = UDim.new(0, 6)
+ListLayout.Padding = UDim.new(0, 5)
 ListLayout.SortOrder = Enum.SortOrder.LayoutOrder
 ListLayout.Parent = Content
 
 -- Emblem Card: Death's-Head Hawkmoth ASCII (VOID // ROOT)
 local EmblemCard = Instance.new("Frame")
 EmblemCard.Name = "EmblemCard"
-EmblemCard.Size = UDim2.new(1, 0, 0, 108)
+EmblemCard.Size = UDim2.new(1, 0, 0, 102)
 EmblemCard.BackgroundColor3 = Color3.fromRGB(18, 18, 21)
 EmblemCard.BorderSizePixel = 0
 EmblemCard.LayoutOrder = 0
@@ -561,12 +666,12 @@ addCorner(EmblemCard, 7)
 addStroke(EmblemCard, Theme.Border, 1)
 
 local AsciiLogo = Instance.new("TextLabel")
-AsciiLogo.Size = UDim2.new(1, -8, 0, 88)
-AsciiLogo.Position = UDim2.fromOffset(4, 3)
+AsciiLogo.Size = UDim2.new(1, -8, 0, 84)
+AsciiLogo.Position = UDim2.fromOffset(4, 2)
 AsciiLogo.BackgroundTransparency = 1
 AsciiLogo.Font = Enum.Font.Code
 AsciiLogo.TextSize = 5
-AsciiLogo.LineHeight = 0.94
+AsciiLogo.LineHeight = 0.92
 AsciiLogo.TextColor3 = Theme.Text
 AsciiLogo.Text = table.concat({
     "\\               /",
@@ -590,7 +695,7 @@ AsciiLogo.Parent = EmblemCard
 
 local BrandTitle = Instance.new("TextLabel")
 BrandTitle.Size = UDim2.new(1, 0, 0, 14)
-BrandTitle.Position = UDim2.new(0, 0, 1, -16)
+BrandTitle.Position = UDim2.new(0, 0, 1, -15)
 BrandTitle.BackgroundTransparency = 1
 BrandTitle.Font = Enum.Font.Code
 BrandTitle.Text = "V O I D  / /  R O O T"
@@ -601,7 +706,7 @@ BrandTitle.Parent = EmblemCard
 -- Bar Fase Siklus (FARM / LOOT)
 local PhaseCard = Instance.new("Frame")
 PhaseCard.Name = "PhaseCard"
-PhaseCard.Size = UDim2.new(1, 0, 0, 40)
+PhaseCard.Size = UDim2.new(1, 0, 0, 38)
 PhaseCard.BackgroundColor3 = Theme.RowBg
 PhaseCard.BorderSizePixel = 0
 PhaseCard.LayoutOrder = 1
@@ -611,7 +716,7 @@ addStroke(PhaseCard, Theme.Border, 1)
 
 local PhaseLabel = Instance.new("TextLabel")
 PhaseLabel.Size = UDim2.new(0.65, -10, 0, 18)
-PhaseLabel.Position = UDim2.fromOffset(10, 5)
+PhaseLabel.Position = UDim2.fromOffset(10, 4)
 PhaseLabel.BackgroundTransparency = 1
 PhaseLabel.Font = Enum.Font.Code
 PhaseLabel.Text = "FASE: FARM"
@@ -622,7 +727,7 @@ PhaseLabel.Parent = PhaseCard
 
 local PhaseTimer = Instance.new("TextLabel")
 PhaseTimer.Size = UDim2.new(0.35, -10, 0, 18)
-PhaseTimer.Position = UDim2.new(0.65, 0, 0, 5)
+PhaseTimer.Position = UDim2.new(0.65, 0, 0, 4)
 PhaseTimer.BackgroundTransparency = 1
 PhaseTimer.Font = Enum.Font.Code
 PhaseTimer.Text = "30s"
@@ -633,7 +738,7 @@ PhaseTimer.Parent = PhaseCard
 
 local PhaseBarBg = Instance.new("Frame")
 PhaseBarBg.Size = UDim2.new(1, -20, 0, 4)
-PhaseBarBg.Position = UDim2.fromOffset(10, 28)
+PhaseBarBg.Position = UDim2.fromOffset(10, 27)
 PhaseBarBg.BackgroundColor3 = Theme.TrackOff
 PhaseBarBg.BorderSizePixel = 0
 PhaseBarBg.Parent = PhaseCard
@@ -649,7 +754,7 @@ addCorner(PhaseBarFill, 999)
 -- Penghitung Antrean Loot (Coins & Gems)
 local LootRow = Instance.new("Frame")
 LootRow.Name = "LootRow"
-LootRow.Size = UDim2.new(1, 0, 0, 30)
+LootRow.Size = UDim2.new(1, 0, 0, 28)
 LootRow.BackgroundColor3 = Theme.RowBg
 LootRow.BorderSizePixel = 0
 LootRow.LayoutOrder = 2
@@ -683,7 +788,7 @@ GemsText.Parent = LootRow
 local function createToggle(labelText, subText, envKey, order)
     local Row = Instance.new("TextButton")
     Row.Name = envKey .. "Row"
-    Row.Size = UDim2.new(1, 0, 0, 42)
+    Row.Size = UDim2.new(1, 0, 0, 40)
     Row.BackgroundColor3 = Theme.RowBg
     Row.AutoButtonColor = false
     Row.Text = ""
@@ -694,8 +799,8 @@ local function createToggle(labelText, subText, envKey, order)
 
     local hasSub = (type(subText) == "string" and #subText > 0)
     local Label = Instance.new("TextLabel")
-    Label.Size = UDim2.new(1, -64, 0, hasSub and 16 or 42)
-    Label.Position = UDim2.fromOffset(11, hasSub and 6 or 0)
+    Label.Size = UDim2.new(1, -64, 0, hasSub and 16 or 40)
+    Label.Position = UDim2.fromOffset(11, hasSub and 5 or 0)
     Label.BackgroundTransparency = 1
     Label.Font = Enum.Font.GothamSemibold
     Label.Text = labelText
@@ -708,7 +813,7 @@ local function createToggle(labelText, subText, envKey, order)
     if hasSub then
         local Sub = Instance.new("TextLabel")
         Sub.Size = UDim2.new(1, -64, 0, 13)
-        Sub.Position = UDim2.fromOffset(11, 22)
+        Sub.Position = UDim2.fromOffset(11, 21)
         Sub.BackgroundTransparency = 1
         Sub.Font = Enum.Font.Code
         Sub.Text = subText
@@ -759,15 +864,17 @@ local function createToggle(labelText, subText, envKey, order)
 end
 
 createToggle("Auto Farm", "TP + M1 otomatis", "AutoFarm", 10)
-createToggle("Auto Skill", "Tekan Move 1-3", "AutoSkill", 11)
-createToggle("Auto Swap Powers", "Rotasi SetLoadout (62 Powers)", "AutoSwap", 12)
-createToggle("Auto Collect", "Klaim koin & gem", "AutoCollect", 13)
-createToggle("Anti AFK", "Cegah kick 20 menit", "AntiAFK", 14)
+createToggle("Priority Boss / Villain", "Kunci Thor, Gojo, Batman & Named", "PriorityBoss", 11)
+createToggle("Anti-Hit Blindspot", "Selalu di belakang atas kepala", "SafeBehind", 12)
+createToggle("Auto Skill", "Tekan Move 1-3", "AutoSkill", 13)
+createToggle("Auto Collect", "Klaim koin & gem", "AutoCollect", 14)
+createToggle("Auto Swap Powers [BETA]", "Eksperimental SetLoadout", "AutoSwap", 15)
+createToggle("Anti AFK", "Cegah kick 20 menit", "AntiAFK", 16)
 
 -- Kontrol Durasi Siklus (Farm & Loot)
 local DurationCard = Instance.new("Frame")
 DurationCard.Name = "DurationCard"
-DurationCard.Size = UDim2.new(1, 0, 0, 62)
+DurationCard.Size = UDim2.new(1, 0, 0, 58)
 DurationCard.BackgroundColor3 = Theme.RowBg
 DurationCard.BorderSizePixel = 0
 DurationCard.LayoutOrder = 90
@@ -777,7 +884,7 @@ addStroke(DurationCard, Theme.Border, 1)
 
 local function createStepper(yOffset, labelStr, whichKey, step)
     local Label = Instance.new("TextLabel")
-    Label.Size = UDim2.new(0.54, -10, 0, 22)
+    Label.Size = UDim2.new(0.54, -10, 0, 20)
     Label.Position = UDim2.fromOffset(10, yOffset)
     Label.BackgroundTransparency = 1
     Label.Font = Enum.Font.GothamMedium
@@ -789,7 +896,7 @@ local function createStepper(yOffset, labelStr, whichKey, step)
 
     local Minus = Instance.new("TextButton")
     Minus.Size = UDim2.fromOffset(22, 20)
-    Minus.Position = UDim2.new(1, -86, 0, yOffset + 1)
+    Minus.Position = UDim2.new(1, -86, 0, yOffset)
     Minus.BackgroundColor3 = Theme.ButtonBg
     Minus.Font = Enum.Font.Code
     Minus.Text = "-"
@@ -801,7 +908,7 @@ local function createStepper(yOffset, labelStr, whichKey, step)
 
     local Val = Instance.new("TextLabel")
     Val.Size = UDim2.fromOffset(36, 20)
-    Val.Position = UDim2.new(1, -62, 0, yOffset + 1)
+    Val.Position = UDim2.new(1, -62, 0, yOffset)
     Val.BackgroundTransparency = 1
     Val.Font = Enum.Font.Code
     Val.Text = tostring(getDuration(whichKey)) .. "s"
@@ -811,7 +918,7 @@ local function createStepper(yOffset, labelStr, whichKey, step)
 
     local Plus = Instance.new("TextButton")
     Plus.Size = UDim2.fromOffset(22, 20)
-    Plus.Position = UDim2.new(1, -26, 0, yOffset + 1)
+    Plus.Position = UDim2.new(1, -26, 0, yOffset)
     Plus.BackgroundColor3 = Theme.ButtonBg
     Plus.Font = Enum.Font.Code
     Plus.Text = "+"
@@ -833,7 +940,7 @@ local function createStepper(yOffset, labelStr, whichKey, step)
 end
 
 createStepper(6, "Durasi Farm", "farm", 5)
-createStepper(34, "Batas Loot", "loot", 5)
+createStepper(32, "Batas Loot", "loot", 5)
 
 -- Drag halus untuk Mouse & Touch
 local function makeDraggable(dragHandle, targetFrame)
@@ -912,7 +1019,7 @@ MinBtn.MouseButton1Click:Connect(function()
     FloatingChip.Visible = true
 end)
 
--- Sinkronisasi tampilan fase, antrean loot & power aktif
+-- Sinkronisasi tampilan fase, antrean loot & target aktif
 local uiAlive = true
 task.spawn(function()
     while uiAlive and ScreenGui.Parent do
@@ -926,7 +1033,7 @@ task.spawn(function()
         local cCount, gCount = readLootCounts()
         CoinsText.Text = "Coins: " .. tostring(cCount)
         GemsText.Text = "Gems: " .. tostring(gCount)
-        SubtitleLabel.Text = "VOID // ROOT • " .. readCurrentPower()
+        SubtitleLabel.Text = "VOID // ROOT • " .. readTargetDisplay()
 
         task.wait(0.25)
     end
